@@ -39,9 +39,9 @@
     safety_margin: 0.30
     safety_a_dec: 1.8
     blind_speed: 1.0
-    path_timeout: 1.0
+    path_timeout: 2.0
     local_path_timeout: 0.3
-    odom_timeout: 0.3
-    scan_timeout: 0.3
+    odom_timeout: 0.5
+    scan_timeout: 0.6
     speed_cap_timeout: 0.3
     tf_timeout: 0.5
