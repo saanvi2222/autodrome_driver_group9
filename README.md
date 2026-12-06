@@ -49,13 +49,13 @@ centerline.csv                                                        /car_N/sca
   point re-checked against the inflated map. Lap finished when progress passes
   the start index + 0.5 m. A simulator reset is detected from a jump in
   `map→car_N/odom`.
-* **pure_pursuit** (50 Hz, wall clock): tracks the local path if fresh
-  (< 0.3 s), otherwise the global path. Lookahead `Ld = 0.8 + 0.35·v`
+* **pure_pursuit** (30 Hz, wall clock): tracks the local path if fresh
+  (< 0.5 s), otherwise the global path. Lookahead `Ld = 0.8 + 0.35·v`
   (≤ 3 m), `δ = atan(2 L sin α / Ld)`. Speed = min(v_max, curvature limit
   `sqrt(a_lat/κ)` with braking look-ahead, steering limit, cross-track slowdown,
   local-planner speed cap, LiDAR safety governor).
-* **Supervision**: stops on stale odom (0.3 s), missing TF, no fresh path
-  (1 s), or lap finished; caps to 1 m/s if LiDAR is stale; LiDAR `inf` values
+* **Supervision**: stops on stale odom (0.5 s), missing TF, no fresh path
+  (2 s), or lap finished; caps to 1 m/s if LiDAR is stale; LiDAR `inf` values
   are ignored, never treated as obstacles.
 
 ## Topics
