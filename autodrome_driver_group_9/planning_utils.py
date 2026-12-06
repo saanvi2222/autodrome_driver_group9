@@ -9,6 +9,8 @@ Conventions
 * Grid cells are (row, col); row follows +y, col follows +x of the map
   origin (nav_msgs/OccupancyGrid, row-major).
 * ``blocked`` = obstacle OR unknown OR within the inflation radius.
+* ``dyn_mask`` = temporary overlay of live obstacles (set_dynamic); it is
+  checked in addition to ``blocked`` by every free-space test and by A*.
 """
 
 import heapq
@@ -109,7 +111,8 @@ class CenterlineProgress:
 # ----------------------------------------------------------------------
 
 class GridMap:
-    """Inflated occupancy grid + clearance cost for A*."""
+    """Inflated occupancy grid + clearance cost for A*, with a temporary
+    dynamic-obstacle overlay."""
 
     def __init__(self, data, width, height, resolution, origin_x,
                  origin_y, origin_yaw=0.0, inflation_radius=0.40,
@@ -147,6 +150,32 @@ class GridMap:
         self.blocked_flat = self.blocked.ravel().tolist()
         self.cost_flat = self.cost_mult.ravel().tolist()
 
+        # Dynamic overlay: bool mask for numpy tests, flat-index set for A*.
+        self.dyn_mask = np.zeros_like(self.blocked)
+        self.dyn_flat = frozenset()
+
+    # -- dynamic overlay -----------------------------------------------
+    def set_dynamic(self, xy, radius):
+        """Replace the overlay with disks of ``radius`` around world points."""
+        self.dyn_mask[:] = False
+        xy = np.asarray(xy, dtype=float).reshape(-1, 2)
+        if len(xy) == 0:
+            self.dyn_flat = frozenset()
+            return
+        k = max(1, int(math.ceil(radius / self.res)))
+        dr, dc = np.mgrid[-k:k + 1, -k:k + 1]
+        m = dr ** 2 + dc ** 2 <= k * k
+        dr, dc = dr[m], dc[m]
+        r, c = self.world_to_grid_np(xy)
+        rr = np.clip((r[:, None] + dr[None]).ravel(), 0, self.height - 1)
+        cc = np.clip((c[:, None] + dc[None]).ravel(), 0, self.width - 1)
+        self.dyn_mask[rr, cc] = True
+        self.dyn_flat = frozenset((rr * self.width + cc).tolist())
+
+    def clear_dynamic(self):
+        self.dyn_mask[:] = False
+        self.dyn_flat = frozenset()
+
     # -- coordinate conversion (supports a rotated origin) -------------
     def world_to_grid(self, x, y):
         dx, dy = x - self.ox, y - self.oy
@@ -172,8 +201,10 @@ class GridMap:
         return 0 <= row < self.height and 0 <= col < self.width
 
     def is_free(self, row, col):
-        return (self.in_bounds(row, col)
-                and not self.blocked_flat[row * self.width + col])
+        if not self.in_bounds(row, col):
+            return False
+        i = row * self.width + col
+        return not self.blocked_flat[i] and i not in self.dyn_flat
 
     def points_free(self, xy, use_blocked=True):
         """Bool array: is each world point in a free (non-inflated) cell."""
@@ -181,7 +212,7 @@ class GridMap:
         ok = (r >= 0) & (r < self.height) & (c >= 0) & (c < self.width)
         out = np.zeros(len(r), dtype=bool)
         m = self.blocked if use_blocked else self.occupied
-        out[ok] = ~m[r[ok], c[ok]]
+        out[ok] = ~(m[r[ok], c[ok]] | self.dyn_mask[r[ok], c[ok]])
         return out
 
     def nearest_free_cell(self, cell, max_dist_m):
@@ -194,7 +225,8 @@ class GridMap:
         c_lo, c_hi = max(0, c0 - k), min(self.width, c0 + k + 1)
         if r_lo >= r_hi or c_lo >= c_hi:
             return None
-        win = ~self.blocked[r_lo:r_hi, c_lo:c_hi]
+        win = ~(self.blocked[r_lo:r_hi, c_lo:c_hi]
+                | self.dyn_mask[r_lo:r_hi, c_lo:c_hi])
         if not win.any():
             return None
         rr, cc = np.nonzero(win)
@@ -216,16 +248,18 @@ _NEIGHBORS = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
               (-1, -1, _SQ2), (-1, 1, _SQ2), (1, -1, _SQ2), (1, 1, _SQ2)]
 
 
-def astar(grid, start, goal, max_expansions=200000):
+def astar(grid, start, goal, max_expansions=200000, heuristic_weight=1.0):
     """8-connected A* on the inflated grid with clearance-weighted cost.
 
     Step cost = move length * cost multiplier of the entered cell, so the
-    Euclidean heuristic (multiplier >= 1) stays admissible.
+    Euclidean heuristic (multiplier >= 1) is admissible. heuristic_weight > 1
+    gives weighted A*: far fewer expansions, path cost <= weight * optimal.
     Returns (list of (row, col), expansions) or (None, expansions).
     """
     W = grid.width
     H = grid.height
     blocked = grid.blocked_flat
+    dyn = grid.dyn_flat
     cost = grid.cost_flat
     sr, sc = start
     gr, gc = goal
@@ -237,7 +271,8 @@ def astar(grid, start, goal, max_expansions=200000):
     g_score = {s: 0.0}
     came = {}
     closed = set()
-    open_heap = [(math.hypot(sr - gr, sc - gc), 0.0, s)]
+    w = float(heuristic_weight)
+    open_heap = [(w * math.hypot(sr - gr, sc - gc), 0.0, s)]
     exp = 0
 
     while open_heap:
@@ -257,17 +292,19 @@ def astar(grid, start, goal, max_expansions=200000):
             if nr < 0 or nr >= H or nc < 0 or nc >= W:
                 continue
             n = nr * W + nc
-            if blocked[n] or n in closed:
+            if blocked[n] or n in closed or n in dyn:
                 continue
             if dr and dc:  # no corner cutting
-                if blocked[r * W + nc] or blocked[nr * W + c]:
+                a = r * W + nc
+                b = nr * W + c
+                if blocked[a] or blocked[b] or a in dyn or b in dyn:
                     continue
             ng = g + step * cost[n]
             if ng < g_score.get(n, math.inf):
                 g_score[n] = ng
                 came[n] = cur
                 heapq.heappush(
-                    open_heap, (ng + math.hypot(nr - gr, nc - gc), ng, n))
+                    open_heap, (ng + w * math.hypot(nr - gr, nc - gc), ng, n))
     else:
         return None, exp
 

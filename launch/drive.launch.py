@@ -6,7 +6,8 @@ Starts, for the selected car only:
   * global_planner  - occupancy-map A* to advancing centerline goals
   * pure_pursuit    - path tracking, speed control, supervision; the ONLY
                       publisher of /car_<car_no>/drive
-  (* local planner  - teammate's node; add it below when ready)
+  * local_planner   - sampled rollouts around the global path; avoids
+                      the opponent and temporary obstacles
 """
 
 import os
@@ -41,9 +42,9 @@ def launch_setup(context, *args, **kwargs):
         # Local planner (teammate): subscribe to /car_N/global_path, scan,
         # odom; publish /car_N/local_path (nav_msgs/Path, frame 'map') and
         # optionally /car_N/speed_cap (std_msgs/Float32).
-        # Node(package=PKG, executable='local_planner',
-        #      name=f'local_planner_car{car_no}', output='screen',
-        #      parameters=[params_file, common]),
+        Node(package=PKG, executable='local_planner',
+             name=f'local_planner_car{car_no}', output='screen',
+             parameters=[params_file, common]),
     ]
     return nodes
 

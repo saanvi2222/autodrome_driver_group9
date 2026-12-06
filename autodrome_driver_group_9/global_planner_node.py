@@ -3,6 +3,8 @@
 Subscribes
   /map                         nav_msgs/OccupancyGrid   (reliable, transient local)
   /car_N/vehicle_parameters    std_msgs/String (JSON)   (reliable, transient local)
+  /car_N/blocked_obstacles     geometry_msgs/PoseArray  live hits from the local
+                               planner; stamped as a temporary overlay
   TF  map -> car_N/base_link, map -> car_N/odom
 
 Publishes (all in frame 'map')
@@ -26,7 +28,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from rclpy.time import Time
 
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseArray, PoseStamped
 from nav_msgs.msg import OccupancyGrid, Path
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
@@ -62,13 +64,17 @@ class GlobalPlannerNode(Node):
         dp('start_snap_radius_m', 0.6)
         dp('max_path_ratio', 1.6)
         dp('finish_extra_m', 0.5)
-        dp('plan_period', 0.2)
+        dp('plan_period', 0.3)
+        dp('heuristic_weight', 1.5)
         dp('tf_timeout', 0.5)
         dp('wheelbase', 0.33)
         dp('max_steer', 0.40)
         dp('kappa_margin', 0.9)
         dp('use_vehicle_parameters', True)
         dp('log_dir', '')
+        dp('dyn_inflation', 0.55)     # radius stamped around each live hit (m)
+        dp('dyn_hold', 2.0)           # s the overlay lives after a request
+        dp('dyn_exclude_r', 0.5)      # ignore hits this close to the car (m)
 
         gp = lambda n: self.get_parameter(n).value  # noqa: E731
         self.car_no = int(gp('car_no'))
@@ -92,6 +98,7 @@ class GlobalPlannerNode(Node):
             start_snap_radius_m=float(gp('start_snap_radius_m')),
             max_path_ratio=float(gp('max_path_ratio')),
             finish_extra_m=float(gp('finish_extra_m')),
+            heuristic_weight=float(gp('heuristic_weight')),
             kappa_max=self._kappa_max())
         self.get_logger().info(
             f'Loaded {len(centerline)} centerline points from {cl_path} '
@@ -107,6 +114,9 @@ class GlobalPlannerNode(Node):
         self.last_result = None
         self.last_ok_time = None
         self.executed = []
+        self.dyn_pts = None           # live hits requested by local planner
+        self.dyn_t = None             # sim time of the last request
+        self.dyn_applied = False      # overlay currently stamped on the grid
 
         latched = QoSProfile(depth=1,
                              reliability=ReliabilityPolicy.RELIABLE,
@@ -114,6 +124,8 @@ class GlobalPlannerNode(Node):
         self.create_subscription(OccupancyGrid, '/map', self.on_map, latched)
         self.create_subscription(String, f'{self.ns}/vehicle_parameters',
                                  self.on_vehicle_params, latched)
+        self.create_subscription(PoseArray, f'{self.ns}/blocked_obstacles',
+                                 self.on_blocked, 1)
 
         self.path_pub = self.create_publisher(Path, f'{self.ns}/global_path', 1)
         self.goal_pub = self.create_publisher(
@@ -126,7 +138,9 @@ class GlobalPlannerNode(Node):
             Path, f'{self.ns}/executed_path', 1)
 
         self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        # Own thread: /tf traffic from both cars must not starve our callbacks.
+        self.tf_listener = TransformListener(self.tf_buffer, self,
+                                             spin_thread=True)
 
         self.log_writer = None
         log_dir = os.path.expanduser(str(gp('log_dir')))
@@ -139,7 +153,7 @@ class GlobalPlannerNode(Node):
             self.log_writer.writerow(
                 ['sim_time', 'x', 'y', 'yaw', 'progress', 'ok', 'reason',
                  'astar_ms', 'total_ms', 'expansions', 'path_len_pts',
-                 'max_kappa', 'kappa_feasible'])
+                 'max_kappa', 'kappa_feasible', 'dyn_overlay'])
             self.get_logger().info(f'Logging planner data to {fn}')
 
         self.create_timer(float(gp('plan_period')), self.plan_once)
@@ -210,6 +224,7 @@ class GlobalPlannerNode(Node):
             self.get_logger().error(f'Map processing failed: {e}')
             return
         self.core.set_map(grid)
+        self.dyn_applied = False      # new grid has no overlay yet
         self.map_msg = msg
         self.get_logger().info(
             f'Map {info.width}x{info.height} @ {info.resolution} m, origin '
@@ -222,6 +237,49 @@ class GlobalPlannerNode(Node):
         out.info = info
         out.data = (grid.blocked.astype(np.int8) * 100).ravel().tolist()
         self.inflated_pub.publish(out)
+
+    # ------------------------------------------------------------------
+    # Dynamic-obstacle overlay
+    # ------------------------------------------------------------------
+    def on_blocked(self, msg):
+        """Store a replan request (live hits in the map frame)."""
+        if msg.header.frame_id not in ('map', ''):
+            self.get_logger().error(
+                f'blocked_obstacles must be in map, got '
+                f'{msg.header.frame_id}', throttle_duration_sec=5.0)
+            return
+        self.dyn_pts = np.array(
+            [(q.position.x, q.position.y) for q in msg.poses],
+            dtype=float).reshape(-1, 2)
+        self.dyn_t = self.get_clock().now()
+        self.dyn_applied = False
+
+    def apply_dynamic(self, x, y, now):
+        """Stamp or expire the overlay on the planning grid before A*."""
+        g = self.core.grid
+
+        # Expire the overlay once dyn_hold passes without a new request.
+        age = (None if self.dyn_t is None
+               else (now - self.dyn_t).nanoseconds * 1e-9)
+        live = age is not None and age <= self.get_parameter('dyn_hold').value
+        if not live:
+            if self.dyn_applied or g.dyn_flat:
+                g.clear_dynamic()
+                self.get_logger().info('Dynamic overlay cleared.')
+            self.dyn_applied = False
+            return
+        if self.dyn_applied:
+            return
+
+        # Skip hits next to the car so the start cell stays free, then stamp.
+        pts = self.dyn_pts
+        far = np.hypot(pts[:, 0] - x, pts[:, 1] - y) > \
+            self.get_parameter('dyn_exclude_r').value
+        g.set_dynamic(pts[far], self.get_parameter('dyn_inflation').value)
+        self.dyn_applied = True
+        self.get_logger().info(
+            f'Dynamic overlay stamped: {int(far.sum())} hits, '
+            f'{len(g.dyn_flat)} cells.')
 
     # ------------------------------------------------------------------
     def lookup_xyyaw(self, target, source):
@@ -259,6 +317,8 @@ class GlobalPlannerNode(Node):
                 self.start_time = None
                 self.finish_time = None
                 self.executed = []
+                self.dyn_pts = None
+                self.dyn_t = None
                 self.get_logger().warning(
                     f'Reset detected (map->odom moved {dx:.2f} m); '
                     f'lap progress and timing cleared.')
@@ -285,6 +345,7 @@ class GlobalPlannerNode(Node):
             self.start_time = now
             self.get_logger().info('Car started moving: lap timer started.')
 
+        self.apply_dynamic(x, y, now)
         r = self.core.plan(x, y, yaw)
         self.last_result = r
 
@@ -323,7 +384,7 @@ class GlobalPlannerNode(Node):
                 r['expansions'],
                 0 if r['path'] is None else len(r['path']),
                 f'{info.get("max_kappa", 0):.3f}',
-                int(info.get('feasible', False))])
+                int(info.get('feasible', False)), int(self.dyn_applied)])
 
     def lap_time(self):
         if self.start_time is None:
@@ -370,6 +431,7 @@ class GlobalPlannerNode(Node):
             'lap_time': self.lap_time(),
             'reset_count': self.reset_count,
             'plan_ms': round(r.get('total_ms', 0.0), 2),
+            'dyn_overlay': self.dyn_applied,
         }
         self.status_pub.publish(String(data=json.dumps(status)))
 

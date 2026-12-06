@@ -5,7 +5,7 @@
   ros__parameters:
     # --- common -------------------------------------------------------
     centerline_path: "~/AUTODROME_Driver/config/centerline.csv"
-    wheelbase: 0.33            # fallback; overridden by /car_N/vehicle_parameters
+    wheelbase: 0.324           # fallback; overridden by /car_N/vehicle_parameters
     max_steer: 0.40            # operating steering limit (rad), sim max 0.4189
     use_vehicle_parameters: true
 
@@ -18,11 +18,12 @@
     start_snap_radius_m: 0.6
     max_path_ratio: 1.6        # reject paths > ratio * arc + 2 m (dead ends)
     finish_extra_m: 0.5        # distance past the start index to finish
-    plan_period: 0.2           # s, replanning period (sim time)
+    plan_period: 0.3           # s, replanning period (sim time)
+    heuristic_weight: 1.5      # weighted A* (1.0 = optimal, slower)
     kappa_margin: 0.9          # plan for 90% of the max curvature
 
     # --- pure pursuit -------------------------------------------------
-    control_rate: 50.0
+    control_rate: 30.0         # Hz; command timeout in the sim is 0.25 s
     base_to_rear_axle: 0.0     # base_link -> rear axle (m); check TF/params
     front_from_base: 0.35      # base_link -> front bumper (m)
     v_max: 4.0                 # m/s; raise once laps are reliable
@@ -40,8 +41,8 @@
     safety_a_dec: 1.8
     blind_speed: 1.0
     path_timeout: 2.0
-    local_path_timeout: 0.3
+    local_path_timeout: 0.5
     odom_timeout: 0.5
     scan_timeout: 0.6
-    speed_cap_timeout: 0.3
+    speed_cap_timeout: 0.5
     tf_timeout: 0.5

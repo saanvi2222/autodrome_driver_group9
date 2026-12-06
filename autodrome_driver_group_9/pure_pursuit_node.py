@@ -60,12 +60,12 @@ class PurePursuitNode(Node):
         super().__init__('pure_pursuit')
         dp = self.declare_parameter
         dp('car_no', 1)
-        dp('control_rate', 50.0)
-        dp('path_timeout', 1.0)        # s (wall) since last global path
-        dp('local_path_timeout', 0.3)  # s (wall) since last local path
-        dp('odom_timeout', 0.3)
-        dp('scan_timeout', 0.3)
-        dp('speed_cap_timeout', 0.3)
+        dp('control_rate', 30.0)
+        dp('path_timeout', 2.0)        # s (wall) since last global path
+        dp('local_path_timeout', 0.5)  # s (wall) since last local path
+        dp('odom_timeout', 0.5)
+        dp('scan_timeout', 0.6)
+        dp('speed_cap_timeout', 0.5)
         dp('tf_timeout', 0.5)          # s (sim) age of map->base_link
         dp('blind_speed', 1.0)         # speed cap without fresh LiDAR
         dp('use_vehicle_parameters', True)
@@ -135,7 +135,9 @@ class PurePursuitNode(Node):
             Float32, f'{ns}/pp/cross_track_error', 1)
 
         self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        # Own thread: /tf traffic from both cars must not starve our callbacks.
+        self.tf_listener = TransformListener(self.tf_buffer, self,
+                                             spin_thread=True)
 
         # Control loop runs on the wall clock so commands keep flowing
         # (zero speed if inputs are stale) even if /clock stalls.
@@ -167,7 +169,10 @@ class PurePursuitNode(Node):
                 f'global_path must be in map, got {msg.header.frame_id}',
                 throttle_duration_sec=5.0)
             return
-        self.global_path = self._path_to_np(msg)
+        xy = self._path_to_np(msg)
+        if len(xy) == 0 and self.finished:
+            return   # keep the last path to steer on while braking
+        self.global_path = xy
         self.global_path_t = self._now_wall()
 
     def on_local_path(self, msg):
@@ -282,7 +287,18 @@ class PurePursuitNode(Node):
     def control(self):
         t0 = time.perf_counter()
         if self.finished:
-            return self.stop('lap finished')
+            # Brake, but keep steering along the last path: stopping with
+            # the wheels straight can run the car into a wall in a corner.
+            steer = 0.0
+            pose = self.get_pose()
+            path = self.global_path if self.global_path is not None \
+                and len(self.global_path) >= 2 else self.local_path
+            if pose is not None and path is not None and len(path) >= 2:
+                _, steer, _ = self.core.compute(*pose, self.speed, path)
+            if self.last_reason != 'lap finished':
+                self.get_logger().warning('STOP: lap finished')
+            self.last_reason = 'lap finished'
+            return self.publish_drive(0.0, steer)
         if not self._fresh(self.odom_t, self.t['odom_timeout']):
             return self.stop('odometry missing or stale')
         pose = self.get_pose()

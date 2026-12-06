@@ -30,6 +30,8 @@ setup(
             'global_planner = '
             'autodrome_driver_group_9.global_planner_node:main',
             'pure_pursuit = autodrome_driver_group_9.pure_pursuit_node:main',
+            'local_planner = '
+            'autodrome_driver_group_9.local_planner_node:main',
         ],
     },
 )

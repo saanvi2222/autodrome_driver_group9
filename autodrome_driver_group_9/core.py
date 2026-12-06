@@ -45,7 +45,10 @@ class GlobalPlannerCore:
         finish_extra_m=0.5,
         kappa_max=1.0,          # set from wheelbase / steering limit
         path_ds=0.1,
+        trim_end_m=0.6,        # drop the goal-end kink of the smoothed path
+        start_on_centerline=True,  # start A* at the car's centerline point
         max_expansions=150000,
+        heuristic_weight=1.5,
         progress_back_m=2.0,
         progress_ahead_m=10.0,
         max_offtrack_m=4.0,
@@ -92,8 +95,20 @@ class GlobalPlannerCore:
         if prog.offtrack:
             out['reason'] = 'far from centerline progress window'
 
-        start = g.nearest_free_cell(g.world_to_grid(x, y),
-                                    self.p['start_snap_radius_m'])
+        # Start the search at the centerline point beside the car rather
+        # than at the car itself, so the route does not shift sideways with
+        # every replan. The local planner measures its lateral offsets from
+        # this route and pure pursuit converges onto it. Fall back to the
+        # car position if that point is not near free space.
+        start = None
+        pin_start = True
+        if self.p['start_on_centerline']:
+            cx, cy = self.cl[prog.idx]
+            start = g.nearest_free_cell(g.world_to_grid(cx, cy), 1.0)
+            pin_start = start is None
+        if start is None:
+            start = g.nearest_free_cell(g.world_to_grid(x, y),
+                                        self.p['start_snap_radius_m'])
         if start is None:
             out['reason'] = 'start not near free space'
             return out
@@ -111,19 +126,27 @@ class GlobalPlannerCore:
                 continue
             tried += 1
             t0 = time.perf_counter()
-            cells, exp = astar(g, start, goal, self.p['max_expansions'])
+            cells, exp = astar(g, start, goal, self.p['max_expansions'],
+                               self.p['heuristic_weight'])
             out['astar_ms'] += (time.perf_counter() - t0) * 1000.0
             out['expansions'] += exp
             if cells is None:
                 continue
             raw = np.array([g.grid_to_world(r, c) for r, c in cells])
-            raw[0] = (x, y)            # start exactly at the car
+            if pin_start:
+                raw[0] = (x, y)        # start exactly at the car
             limit = (self.p['max_path_ratio'] * ahead
                      + self.p['max_path_extra_m'])
             if path_length(raw) > limit:
                 continue               # leaves the main circuit
             path, info = smooth_path(raw, g, self.p['kappa_max'],
                                      ds=self.p['path_ds'])
+            # The goal endpoint is held fixed while smoothing, which can
+            # leave a kink in the last few points; consumers (speed
+            # profile, local planner curvature checks) should not see it.
+            n_trim = int(round(self.p['trim_end_m'] / self.p['path_ds']))
+            if len(path) > n_trim + 10:
+                path = path[:-n_trim]
             out.update(ok=True, path=path, goal=g.grid_to_world(*goal),
                        goal_idx=idx, smooth=info)
             break
