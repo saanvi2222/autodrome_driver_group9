@@ -58,7 +58,7 @@ class CenterlineProgress:
     """
 
     def __init__(self, centerline, back_m=2.0, ahead_m=10.0,
-                 max_offtrack_m=4.0):
+                 max_offtrack_m=4.0, recover_m=25.0):
         self.cl = np.asarray(centerline, dtype=float)
         self.n = len(self.cl)
         d = np.diff(np.vstack([self.cl, self.cl[:1]]), axis=0)
@@ -68,6 +68,7 @@ class CenterlineProgress:
         self.back = max(1, int(back_m / self.spacing))
         self.ahead = max(1, int(ahead_m / self.spacing))
         self.max_offtrack = max_offtrack_m
+        self.recover = max(self.ahead, int(recover_m / self.spacing))
         self.reset()
 
     def reset(self):
@@ -89,11 +90,22 @@ class CenterlineProgress:
         idxs = (self.idx + offsets) % self.n
         d = np.hypot(cl[idxs, 0] - x, cl[idxs, 1] - y)
         k = int(np.argmin(d))
-        # Far from the window: do NOT jump elsewhere on the track (that
-        # could land on a parallel section). Hold progress and flag it.
-        self.offtrack = bool(d[k] > self.max_offtrack)
-        if self.offtrack:
+        if d[k] > self.max_offtrack:
+            # Outside the window. If updates lagged (slow machine) the car
+            # may simply have driven past it: look further ahead along the
+            # lap, never backwards or anywhere else on the track.
+            fwd = np.arange(self.ahead + 1, self.recover + 1)
+            fidx = (self.idx + fwd) % self.n
+            fd = np.hypot(cl[fidx, 0] - x, cl[fidx, 1] - y)
+            j = int(np.argmin(fd))
+            if fd[j] > self.max_offtrack:
+                self.offtrack = True       # really off track: hold
+                return self.idx
+            self.offtrack = False
+            self.advanced += int(fwd[j])
+            self.idx = int(fidx[j])
             return self.idx
+        self.offtrack = False
         if offsets[k] > 0:
             self.advanced += int(offsets[k])
             self.idx = int(idxs[k])

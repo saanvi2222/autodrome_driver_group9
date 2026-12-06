@@ -366,7 +366,9 @@ class GlobalPlannerNode(Node):
                 f'progress {100 * r["fraction"]:.1f}%  goal_idx '
                 f'{r["goal_idx"]}  path {len(r["path"])} pts  A* '
                 f'{r["astar_ms"]:.1f} ms  total {r["total_ms"]:.1f} ms  '
-                f'max kappa {info.get("max_kappa", 0):.2f}',
+                f'max kappa {info.get("max_kappa", 0):.2f}  '
+                f'car ({x:.1f},{y:.1f})  gap {r.get("start_gap", 0):.1f} m'
+                f'{"  OFFTRACK" if self.core.progress.offtrack else ""}',
                 throttle_duration_sec=2.0)
         else:
             # Do not republish an old path: the controller times out on a

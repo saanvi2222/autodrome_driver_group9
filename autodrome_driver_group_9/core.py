@@ -102,8 +102,10 @@ class GlobalPlannerCore:
         # car position if that point is not near free space.
         start = None
         pin_start = True
-        if self.p['start_on_centerline']:
-            cx, cy = self.cl[prog.idx]
+        cx, cy = self.cl[prog.idx]
+        out['start_gap'] = math.hypot(cx - x, cy - y)
+        if (self.p['start_on_centerline'] and not prog.offtrack
+                and out['start_gap'] < 2.0):
             start = g.nearest_free_cell(g.world_to_grid(cx, cy), 1.0)
             pin_start = start is None
         if start is None:
@@ -190,6 +192,7 @@ class PurePursuitCore:
         brake_hysteresis=0.3,     # m/s over v_safe -> command 0 (hard brake)
         sensor_range=5.0,         # LiDAR max range (m)
         cap_to_sensor_range=False,  # never outrun the stopping distance
+        end_margin=0.5,           # stop this far before the path end (m)
     )
 
     def __init__(self, **params):
@@ -273,5 +276,16 @@ class PurePursuitCore:
 
         if 0.0 < speed < p['v_min'] and v_safe >= p['v_min']:
             speed = p['v_min']
+
+        # Never outrun the path: be able to stop before it ends. A fresh
+        # global path reaches several metres ahead, so this only acts when
+        # replanning lags (slow machine) or the path really ends.
+        rem = float(np.hypot(*np.diff(path[i0:], axis=0).T).sum()) \
+            if len(path) - i0 > 1 else 0.0
+        v_end = math.sqrt(2.0 * p['a_dec'] * max(rem - p['end_margin'], 0.0))
+        if v_end < speed:
+            speed = v_end
+            dbg['reason'] = 'end of path'
+        dbg['path_remaining'] = rem
         dbg.update(v_path=v_path, v_steer=v_steer, v_safe=v_safe)
         return float(speed), float(steer), dbg

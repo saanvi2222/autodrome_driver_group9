@@ -150,3 +150,19 @@ def test_curvature_circle():
     c = np.column_stack([2 * np.cos(t), 2 * np.sin(t)])
     k = curvature(resample(c, 0.1))
     assert abs(np.median(k) - 0.5) < 0.01
+
+
+def test_progress_recovers_after_lag():
+    # Straight centerline, 0.1 m spacing, 100 m long.
+    xs = np.arange(0, 100, 0.1)
+    cl = np.column_stack([xs, np.zeros_like(xs)])
+    p = CenterlineProgress(cl)
+    p.update(0.0, 0.0)
+    # The car jumps 20 m ahead between updates (planner lagged).
+    p.update(20.0, 0.0)
+    assert not p.offtrack
+    assert abs(cl[p.idx, 0] - 20.0) < 0.2
+    # Far off to the side: hold progress.
+    i = p.idx
+    p.update(25.0, 10.0)
+    assert p.offtrack and p.idx == i
